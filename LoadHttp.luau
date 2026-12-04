@@ -1,197 +1,142 @@
-local mloadstring = require(script.Loadstring)
 local HttpService = game:GetService("HttpService")
-local lz4 = require(script.LZ4)
+local mloadstring = require(script.Loadstring)
+
+--usage:
+--local loadhttp = require(path.to.LoadHttp)
+--loadhttp("https://example.com/script.lua")
+--loadhttp(url, env, { Debug = true, Refresh = true })
+--
+--settings (третий аргумент, всё необязательно):
+--Debug(false)               - logs
+--Cache(true)                  - cache compilied script?
+--Refresh(false)             - orce download again and refresh cache
+--MaxSizeMB(20)         -max script size in MB
+--Retries(2)                   - how many retries if network error
+--RetryDelay(0.5)          - pause between retries
+--RequireHttps(true)    - ban http://
+
+local DEFAULTS = {
+	Debug = false,
+	Cache = true,
+	Refresh = false,
+	MaxSizeMB = 20,
+	Retries = 0,
+	RetryDelay = 0.5,
+	RequireHttps = true,
+}
 local cache = {}
 
-_LOADHTTP_DEBUG = false
-_LOADHTTP_MAX_SIZE = 20
-_LOADHTTP_CLEAR_CACHE = false
-_LOADHTTP_COMPRESS = false
-_LOADHTTP_SAVE_SOURCE = false
-_LOADHTTP_SHOW_PERFORMANCE = false
-
-local function log(...)
-	if _LOADHTTP_DEBUG then
-		print(...)
-	end
-end
-
-local function fmt_time(t)
-	return string.format("%.4f", t)
-end
-
-local function bytesize(bytes)
-	if bytes >= 1024 * 1024 then
-		return string.format("%.2f MB", bytes / (1024 * 1024))
+local function formatSize(bytes)
+	if bytes >= 1048576 then
+		return string.format("%.2f MB", bytes / 1048576)
 	elseif bytes >= 1024 then
 		return string.format("%.2f KB", bytes / 1024)
-	else
-		return string.format("%d B", bytes)
 	end
+	return bytes .. " B"
 end
 
--- Example loadhttp("https://mycoolsource.xyz/helloworld.lua")
-return function(url, env)
-	if not url or url == "" then
-		error("LoadHttp: url is empty")
-		return nil, "no url"
+local function fetch(url, retries, delay)
+	local lastErr
+	for attempt = 0, retries do
+		local ok, result = pcall(HttpService.GetAsync, HttpService, url, false)
+		if ok then
+			return result
+		end
+		lastErr = result
+		if attempt < retries then
+			task.wait(delay * (attempt + 1))
+		end
+	end
+	return nil, lastErr
+end
+
+local function run(entry, env, log)
+	local startTime = os.clock()
+	local ok, result = pcall(entry.func, env)
+	if not ok then
+		log("exec error: %s", tostring(result))
+		return nil, result
+	end
+	log("executed in %.4f sec", os.clock() - startTime)
+	return result
+end
+
+return function(url, env, opts)
+	if type(url) ~= "string" or url == "" then
+		error("LoadHttp: url must be a non-empty string", 2)
+	end
+
+	opts = opts or {}
+	local function opt(key)
+		local value = opts[key]
+		if value == nil then
+			return DEFAULTS[key]
+		end
+		return value
+	end
+
+	local debugEnabled = opt("Debug")
+	local function log(fmt, ...)
+		if debugEnabled then
+			print("[LoadHttp] " .. string.format(fmt, ...))
+		end
+	end
+
+	if opt("RequireHttps") and string.lower(string.sub(url, 1, 8)) ~= "https://" then
+		return nil, "only https urls are allowed"
 	end
 
 	env = env or getfenv(2)
 
-	--check cache
-	if not _LOADHTTP_CLEAR_CACHE then
-		local cached = cache[url]
-		if cached then
-			log("~cache hit~ (picking script from cache)")
-			log("~cache hit~ (" .. bytesize(cached.size) .. ")")
-			local start_time = os.clock()
-			local ok, result = pcall(cached.func, env)
-			local exec_time = os.clock() - start_time
-			if ok then
-				log(string.format("exec time: %.6f sec", exec_time))
-				if _LOADHTTP_SHOW_PERFORMANCE then
-					log("~performance: 100% (from cache)~")
-				end
-				return result
-			else
-				log("exec error: " .. tostring(result))
-				return nil, result
-			end
-		else
-			log("~cache miss~ (picking script from scratch)")
+	local useCache = opt("Cache")
+	local byEnv = cache[url]
+
+	-- cache hit
+	if useCache and not opt("Refresh") and byEnv then
+		local entry = byEnv[env]
+		if entry then
+			log("cache hit (%s)", formatSize(entry.size))
+			return run(entry, env, log)
 		end
 	end
 
-	--loading 
-	log("~loading~")
-	local load_start = os.clock()
-	local ok, source = pcall(function()
-		return HttpService:GetAsync(url, false) 
-	end)
-	local load_time = os.clock() - load_start
-
-	if not ok then
-		log("http error: " .. tostring(source))
-		return nil, source
-	end
-
-	if type(source) ~= "string" then
-		log("response is not a string (got " .. type(source) .. ")")
-		return nil, "invalid response type"
+	-- download
+	local loadStart = os.clock()
+	local source, fetchErr = fetch(url, opt("Retries"), opt("RetryDelay"))
+	if not source then
+		log("http error: %s", tostring(fetchErr))
+		return nil, fetchErr
 	end
 
 	local size = #source
-	local max_size_bytes = _LOADHTTP_MAX_SIZE * 1024 * 1024
-
-	if size > max_size_bytes then
-		log(string.format("script too large (%s, max %d MB)", bytesize(size), _LOADHTTP_MAX_SIZE))
-		return nil, "script too large"
-	end
-
 	if size == 0 then
-		log("empty response")
 		return nil, "empty response"
 	end
-
-	log(string.format("loaded %s (%s) in %s sec", bytesize(size), size .. " bytes", fmt_time(load_time)))
-
-	-- compress
-	local compressed = source
-	local compress_time = 0
-	if _LOADHTTP_COMPRESS and size > 128 then
-		local compress_start = os.clock()
-		local compress_ok, result = pcall(lz4.compress, source)
-		compress_time = os.clock() - compress_start
-
-		if compress_ok and result then
-			local new_size = #result
-			if new_size < size then
-				compressed = result
-				log(string.format("compressed from %s to %s (%.1f%%) in %s sec", 
-					bytesize(size), 
-					bytesize(new_size), 
-					(new_size / size) * 100,
-					fmt_time(compress_time)))
-			else
-				log(string.format("compression not beneficial: %s -> %s", 
-					bytesize(size), bytesize(new_size)))
-			end
-		else
-			log("compression failed")
-		end
-	elseif _LOADHTTP_COMPRESS and size <= 128 then
-		log("skipping compression: data too small (" .. bytesize(size) .. ")")
+	if size > opt("MaxSizeMB") * 1048576 then
+		log("script too large (%s)", formatSize(size))
+		return nil, "script too large"
 	end
+	log("downloaded %s in %.4f sec", formatSize(size), os.clock() - loadStart)
 
-	--compile
-	log("~compiling~ (" .. bytesize(size) .. ")")
-	local compile_start = os.clock()
-	local compiled, err = mloadstring(source, env)
-	local compile_time = os.clock() - compile_start
-
+	-- compile
+	local compileStart = os.clock()
+	local compiled, compileErr = mloadstring(source, env)
 	if not compiled then
-		log("compile error: " .. tostring(err))
-		return nil, err
+		log("compile error: %s", tostring(compileErr))
+		return nil, compileErr
 	end
+	log("compiled in %.4f sec", os.clock() - compileStart)
 
-	log(string.format("compile time: %.6f sec", compile_time))
+	local entry = { func = compiled, size = size }
 
-	--saving cache
-	if not _LOADHTTP_CLEAR_CACHE then
-		if _LOADHTTP_SAVE_SOURCE then
-			cache[url] = {
-				func = compiled,
-				size = size,
-				compressed = compressed
-			}
-		else
-			cache[url] = {
-				func = compiled,
-				size = size
-			}
+	-- save to cache
+	if useCache then
+		if not byEnv then
+			byEnv = setmetatable({}, { __mode = "k" })
+			cache[url] = byEnv
 		end
+		byEnv[env] = entry
 	end
 
-	--running
-	log("~running~ (" .. bytesize(size) .. ")")
-	local exec_start = os.clock()
-	local ok2, result = pcall(compiled, env)
-	local exec_time = os.clock() - exec_start
-
-	if not ok2 then
-		log("exec error: " .. tostring(result))
-		return nil, result
-	end
-
-	log(string.format("^^^^^^^^^^^^^^^^^ executed from " .. url .. " in: %.6f sec", exec_time))
-	log("~done~ (" .. bytesize(size) .. ")")
-
-	-- performance
-	if _LOADHTTP_SHOW_PERFORMANCE then
-		local total_time = load_time + compile_time + exec_time + compress_time
-		if total_time > 0 then
-			local load_percent = (load_time / total_time) * 100
-			local compile_percent = (compile_time / total_time) * 100
-			local exec_percent = (exec_time / total_time) * 100
-
-			local performance_score = 100 - ((load_percent * 0.3) + (compile_percent * 0.4) + (exec_percent * 0.3))
-			performance_score = math.max(0, math.min(100, performance_score))
-
-			if performance_score >= 90 then
-				log(string.format("~performance: %.1f%% (excellent)~", performance_score))
-			elseif performance_score >= 70 then
-				log(string.format("~performance: %.1f%% (good)~", performance_score))
-			elseif performance_score >= 50 then
-				log(string.format("~performance: %.1f%% (ok)~", performance_score))
-			else
-				log(string.format("~performance: %.1f%% (slow)~", performance_score))
-			end
-
-			log(string.format("~load: %.1f%%, compile: %.1f%%, exec: %.1f%%~", 
-				load_percent, compile_percent, exec_percent))
-		end
-	end
-
-	return result
+	return run(entry, env, log)
 end
